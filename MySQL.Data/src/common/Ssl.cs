@@ -32,6 +32,7 @@ using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Pkcs;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Security;
@@ -66,12 +67,19 @@ namespace MySql.Data.Common
     private bool _treatCertificatesAsPemFormat;
 
     /// <summary>
-    /// Defines the supported TLS protocols.
+    /// Defines the default supported TLS protocols.
+    /// Kept immutable (computed per call via <see cref="GetTlsProtocols"/> when TlsVersion is set)
+    /// so connection-specific TlsVersion settings do not leak across concurrent connections.
     /// </summary>
-    private static SslProtocols[] tlsProtocols = new SslProtocols[] { SslProtocols.Tls12};
-    private static Dictionary<string, SslProtocols> tlsConnectionRef = new Dictionary<string, SslProtocols>();
-    private static Dictionary<string, int> tlsRetry = new Dictionary<string, int>();
-    private static SemaphoreSlim semaphoreSlim = new SemaphoreSlim(1, 1);
+    private static readonly SslProtocols[] defaultTlsProtocols = new SslProtocols[] { SslProtocols.Tls12 };
+
+    // ConcurrentDictionary replaces the upstream Dictionary + partial SemaphoreSlim/lock scheme:
+    // upstream performed unlocked tlsRetry.Remove(connectionId) after AuthenticateAsClient while
+    // another thread could be between tlsRetry.ContainsKey and tlsRetry[connectionId] (or inside
+    // catch(AggregateException)), causing KeyNotFoundException and dictionary corruption under
+    // concurrent first-time TLS connections for the same connection string.
+    private static readonly ConcurrentDictionary<string, SslProtocols> tlsConnectionRef = new ConcurrentDictionary<string, SslProtocols>();
+    private static readonly ConcurrentDictionary<string, int> tlsRetry = new ConcurrentDictionary<string, int>();
 
     #endregion
 
@@ -222,57 +230,25 @@ namespace MySql.Data.Common
         : GetPFXClientCertificates();
 
       string connectionId = connectionString.GetHashCode().ToString();
+      SslProtocols[] protocols = GetTlsProtocols();
       SslProtocols tlsProtocol = SslProtocols.None;
 
-      if (_settings.TlsVersion != null)
+      cancellationToken.ThrowIfCancellationRequested();
+
+      if (tlsConnectionRef.TryGetValue(connectionId, out var protocol))
       {
-        SslProtocols sslProtocolsToUse = (SslProtocols)Enum.Parse(typeof(SslProtocols), _settings.TlsVersion);
-        List<SslProtocols> listProtocols = new List<SslProtocols>();
-
-#if NET5_0_OR_GREATER
-        if (sslProtocolsToUse.HasFlag(SslProtocols.Tls13))
-          listProtocols.Add(SslProtocols.Tls13);
-#else
-        // 12288 represents the numerical value of SslProtocols.Tls13 enum option.
-        if (sslProtocolsToUse.HasFlag((SslProtocols)12288))
-          listProtocols.Add((SslProtocols)12288);
-#endif
-
-        if (sslProtocolsToUse.HasFlag(SslProtocols.Tls12))
-          listProtocols.Add(SslProtocols.Tls12);
-
-        tlsProtocols = listProtocols.ToArray();
+        tlsProtocol = protocol;
       }
-
-      semaphoreSlim.Wait(cancellationToken);
-
-
-      try
+      else
       {
-        if (tlsConnectionRef.TryGetValue(connectionId, out var protocol))
+        // Capture retryIndex atomically so a concurrent tlsRetry.TryRemove after handshake
+        // completion cannot cause a KeyNotFoundException.
+        int retryIndex = tlsRetry.GetOrAdd(connectionId, 0);
+        for (int i = retryIndex; i < protocols.Length; i++)
         {
-          tlsProtocol = protocol;
-        }
-        else
-        {
-          if (!tlsRetry.ContainsKey(connectionId))
-          {
-            lock (tlsRetry)
-            {
-              tlsRetry[connectionId] = 0;
-            }
-          }
-          for (int i = tlsRetry[connectionId]; i < tlsProtocols.Length; i++)
-          {
-            tlsProtocol |= tlsProtocols[i];
-          }
+          tlsProtocol |= protocols[i];
         }
       }
-      finally
-      {
-        semaphoreSlim.Release();
-      }
-
 
       try
       {
@@ -281,22 +257,22 @@ namespace MySql.Data.Common
         using (cancellationToken.Register(() => throw new AggregateException($"Authentication to host '{_settings.Server}' failed.", new IOException())))
           sslStream.AuthenticateAsClient(_settings.Server, certs, tlsProtocol, false);
 
-        lock (tlsConnectionRef)
-        {
-          tlsConnectionRef[connectionId] = tlsProtocol;
-        }
-        tlsRetry.Remove(connectionId);
+        tlsConnectionRef[connectionId] = tlsProtocol;
+        tlsRetry.TryRemove(connectionId, out _);
       }
       catch (AggregateException ex)
       {
         if (ex.GetBaseException() is IOException)
         {
-          tlsConnectionRef.Remove(connectionId);
-          if (tlsRetry.ContainsKey(connectionId))
+          tlsConnectionRef.TryRemove(connectionId, out _);
+          // Atomically increment retryCount via CAS loop to avoid lost updates or KeyNotFoundException
+          // when multiple connections fail concurrently on the same connectionId.
+          while (tlsRetry.TryGetValue(connectionId, out int retryCount))
           {
-            if (tlsRetry[connectionId] > tlsProtocols.Length)
+            if (retryCount > protocols.Length)
               throw new MySqlException(Resources.SslConnectionError, ex);
-            tlsRetry[connectionId] += 1;
+            if (tlsRetry.TryUpdate(connectionId, retryCount + 1, retryCount))
+              break;
           }
         }
         throw ex.GetBaseException();
@@ -336,55 +312,25 @@ namespace MySql.Data.Common
         : GetPFXClientCertificates();
 
       string connectionId = connectionString.GetHashCode().ToString();
+      SslProtocols[] protocols = GetTlsProtocols();
       SslProtocols tlsProtocol = SslProtocols.None;
 
-      if (_settings.TlsVersion != null)
+      cancellationToken.ThrowIfCancellationRequested();
+
+      if (tlsConnectionRef.TryGetValue(connectionId, out var protocol))
       {
-        SslProtocols sslProtocolsToUse = (SslProtocols)Enum.Parse(typeof(SslProtocols), _settings.TlsVersion);
-        List<SslProtocols> listProtocols = new List<SslProtocols>();
-
-#if NET5_0_OR_GREATER
-        if (sslProtocolsToUse.HasFlag(SslProtocols.Tls13))
-          listProtocols.Add(SslProtocols.Tls13);
-#else
-        // 12288 represents the numerical value of SslProtocols.Tls13 enum option.
-        if (sslProtocolsToUse.HasFlag((SslProtocols)12288))
-          listProtocols.Add((SslProtocols)12288);
-#endif
-
-        if (sslProtocolsToUse.HasFlag(SslProtocols.Tls12))
-          listProtocols.Add(SslProtocols.Tls12);
-
-        tlsProtocols = listProtocols.ToArray();
+        tlsProtocol = protocol;
       }
-
-      await semaphoreSlim.WaitAsync(cancellationToken).ConfigureAwait(false);
-      try
+      else
       {
-        if (tlsConnectionRef.TryGetValue(connectionId, out var protocol))
+        // Capture retryIndex atomically so a concurrent tlsRetry.TryRemove after handshake
+        // completion cannot cause a KeyNotFoundException.
+        int retryIndex = tlsRetry.GetOrAdd(connectionId, 0);
+        for (int i = retryIndex; i < protocols.Length; i++)
         {
-          tlsProtocol = protocol;
-        }
-        else
-        {
-          if (!tlsRetry.ContainsKey(connectionId))
-          {
-            lock (tlsRetry)
-            {
-              tlsRetry[connectionId] = 0;
-            }
-          }
-          for (int i = tlsRetry[connectionId]; i < tlsProtocols.Length; i++)
-          {
-            tlsProtocol |= tlsProtocols[i];
-          }
+          tlsProtocol |= protocols[i];
         }
       }
-      finally
-      {
-        semaphoreSlim.Release();
-      }
-
 
       try
       {
@@ -393,22 +339,22 @@ namespace MySql.Data.Common
         using (cancellationToken.Register(() => throw new AggregateException($"Authentication to host '{_settings.Server}' failed.", new IOException())))
           await sslStream.AuthenticateAsClientAsync(_settings.Server, certs, tlsProtocol, false).ConfigureAwait(false);
 
-        lock (tlsConnectionRef)
-        {
-          tlsConnectionRef[connectionId] = tlsProtocol;
-        }
-        tlsRetry.Remove(connectionId);
+        tlsConnectionRef[connectionId] = tlsProtocol;
+        tlsRetry.TryRemove(connectionId, out _);
       }
       catch (AggregateException ex)
       {
         if (ex.GetBaseException() is IOException)
         {
-          tlsConnectionRef.Remove(connectionId);
-          if (tlsRetry.ContainsKey(connectionId))
+          tlsConnectionRef.TryRemove(connectionId, out _);
+          // Atomically increment retryCount via CAS loop to avoid lost updates or KeyNotFoundException
+          // when multiple connections fail concurrently on the same connectionId.
+          while (tlsRetry.TryGetValue(connectionId, out int retryCount))
           {
-            if (tlsRetry[connectionId] > tlsProtocols.Length)
+            if (retryCount > protocols.Length)
               throw new MySqlException(Resources.SslConnectionError, ex);
-            tlsRetry[connectionId] += 1;
+            if (tlsRetry.TryUpdate(connectionId, retryCount + 1, retryCount))
+              break;
           }
         }
         throw ex.GetBaseException();
@@ -419,6 +365,32 @@ namespace MySql.Data.Common
       stream.SequenceByte = 2;
 
       return new Tuple<MySqlStream, Stream>(stream, baseStream);
+    }
+
+    /// <summary>
+    /// Resolves the TLS protocols for the current connection without mutating shared static state.
+    /// </summary>
+    private SslProtocols[] GetTlsProtocols()
+    {
+      if (_settings.TlsVersion == null)
+        return defaultTlsProtocols;
+
+      SslProtocols sslProtocolsToUse = (SslProtocols)Enum.Parse(typeof(SslProtocols), _settings.TlsVersion);
+      List<SslProtocols> listProtocols = new List<SslProtocols>();
+
+#if NET5_0_OR_GREATER
+      if (sslProtocolsToUse.HasFlag(SslProtocols.Tls13))
+        listProtocols.Add(SslProtocols.Tls13);
+#else
+      // 12288 represents the numerical value of SslProtocols.Tls13 enum option.
+      if (sslProtocolsToUse.HasFlag((SslProtocols)12288))
+        listProtocols.Add((SslProtocols)12288);
+#endif
+
+      if (sslProtocolsToUse.HasFlag(SslProtocols.Tls12))
+        listProtocols.Add(SslProtocols.Tls12);
+
+      return listProtocols.ToArray();
     }
 
     /// <summary>
