@@ -196,6 +196,21 @@ namespace MySql.Data.Common
     }
 
     /// <summary>
+    /// Aborts a TLS handshake when the token is cancelled by disposing its stream. A callback
+    /// registered on a token must not throw: its exception reaches whoever cancels the token,
+    /// not the handshake, which keeps waiting.
+    /// </summary>
+    private static CancellationTokenRegistration AbortOnCancel(SslStream sslStream, CancellationToken cancellationToken)
+    {
+      return cancellationToken.Register(state => ((SslStream)state).Dispose(), sslStream);
+    }
+
+    private OperationCanceledException HandshakeCancelled(Exception inner, CancellationToken cancellationToken)
+    {
+      return new OperationCanceledException($"Authentication to host '{_settings.Server}' was cancelled.", inner, cancellationToken);
+    }
+
+    /// <summary>
     /// Initiates the SSL connection.
     /// </summary>
     /// <param name="baseStream">The base stream.</param>
@@ -278,8 +293,17 @@ namespace MySql.Data.Common
       {
         tlsProtocol = (tlsProtocol == SslProtocols.None) ? SslProtocols.Tls12 : tlsProtocol;
 
-        using (cancellationToken.Register(() => throw new AggregateException($"Authentication to host '{_settings.Server}' failed.", new IOException())))
-          sslStream.AuthenticateAsClient(_settings.Server, certs, tlsProtocol, false);
+        using (AbortOnCancel(sslStream, cancellationToken))
+        {
+          try
+          {
+            sslStream.AuthenticateAsClient(_settings.Server, certs, tlsProtocol, false);
+          }
+          catch (Exception ex) when (cancellationToken.IsCancellationRequested && !(ex is OperationCanceledException))
+          {
+            throw HandshakeCancelled(ex, cancellationToken);
+          }
+        }
 
         lock (tlsConnectionRef)
         {
@@ -390,8 +414,17 @@ namespace MySql.Data.Common
       {
         tlsProtocol = (tlsProtocol == SslProtocols.None) ? SslProtocols.Tls12 : tlsProtocol;
 
-        using (cancellationToken.Register(() => throw new AggregateException($"Authentication to host '{_settings.Server}' failed.", new IOException())))
-          await sslStream.AuthenticateAsClientAsync(_settings.Server, certs, tlsProtocol, false).ConfigureAwait(false);
+        using (AbortOnCancel(sslStream, cancellationToken))
+        {
+          try
+          {
+            await sslStream.AuthenticateAsClientAsync(_settings.Server, certs, tlsProtocol, false).ConfigureAwait(false);
+          }
+          catch (Exception ex) when (cancellationToken.IsCancellationRequested && !(ex is OperationCanceledException))
+          {
+            throw HandshakeCancelled(ex, cancellationToken);
+          }
+        }
 
         lock (tlsConnectionRef)
         {
